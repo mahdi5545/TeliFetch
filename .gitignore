@@ -1,0 +1,12 @@
+/target/
+*.session
+*.session-journal
+*.session-wal
+*.session-shm
+/tdata/
+.env
+
+# Telegram authorization databases (including SQLite sidecar files)
+*.sqlite*
+*.db-wal
+*.db-shm
