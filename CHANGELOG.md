@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0-dev.1 (development snapshot)
+
+- Begin the 0.2.0 download-integrity work: verify that the fetched Telegram document size matches the search metadata.
+- Require every expected Telegram chunk to be marked complete before a transfer can be reported as verified.
+- Record a SHA-256 digest for every received chunk, flush the cache, read it back, and compare each stored chunk against its recorded digest before reporting success. Also calculate a whole-file SHA-256 fingerprint for diagnostics.
+- Retry a failed transfer when the download manager opens a fresh GET using the same local URL; a retry resets the previous attempt's chunk map and digest records.
+- Remove a verified cache after HTTP response bodies have emitted byte ranges whose union covers the complete file and all tracked response bodies have closed; this does not acknowledge the external download manager's final disk write.
+- Group terminal dashboard rows for large selections (5/10/50/100 files per row), while keeping the aggregate file count, total size, downloaded size, remaining size, and combined speeds visible.
+- This is an early development snapshot. Persistent cache recovery after restarting TeliFetch, automatic reconnection after network loss, and the full standalone Download Manager module are not implemented yet.
+
 ## 0.1.18
 
 - Prepare a Linux source distribution for sharing with new users.
