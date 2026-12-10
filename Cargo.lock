@@ -2050,7 +2050,7 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
 name = "telifetch"
-version = "0.1.18"
+version = "0.2.0-dev.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2068,6 +2068,7 @@ dependencies = [
  "percent-encoding",
  "rpassword",
  "rustyline",
+ "sha2",
  "tokio",
  "unicode-width",
  "uuid",

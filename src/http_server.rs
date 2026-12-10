@@ -984,7 +984,13 @@ async fn verify_cache_file(
         );
     }
 
-    Ok(format!("{:x}", whole_file_hasher.finalize()))
+    let digest = whole_file_hasher.finalize();
+    let mut hash = String::with_capacity(digest.len() * 2);
+    for &byte in digest.iter() {
+        hash.push(b"0123456789abcdef"[(byte >> 4) as usize] as char);
+        hash.push(b"0123456789abcdef"[(byte & 0x0f) as usize] as char);
+    }
+    Ok(hash)
 }
 
 async fn download_chunk_worker(
