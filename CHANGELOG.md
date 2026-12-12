@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.2.0 (stable release)
+
+- Fix the remaining XDM cache-retention case: track each exact byte slice emitted from the verified cache into the HTTP response body, rather than recording coverage only when an entire requested Range reaches EOF. This preserves useful data from XDM-style partial, overlapping, cancelled, and retried Range requests.
+- Merge incremental slices into a unique-byte coverage map; duplicate and overlapping responses cannot inflate coverage or hide missing intervals.
+- Start cache cleanup as soon as the verified file's unique-byte coverage becomes complete. Require two seconds without further HTTP body activity, but do not wait for every redundant response/connection object to close.
+- Add regression coverage proving that separate partial responses can complete the file coverage and allow cleanup while a response guard remains alive; incomplete coverage still keeps the cache.
+
+## 0.2.0-dev.4.2 (development snapshot)
+
+- Fix an HTTP body-stream bug that aborted a valid range after each 64 KiB yield whenever the Telegram transfer had already reached its terminal state. The stream now reports an error only when the specific Telegram chunk needed by the current range is unavailable; completed chunks continue streaming until the requested HTTP range is fully emitted.
+- Add a regression test for the completed-transfer/multi-chunk HTTP streaming state. This addresses repeated downloader retries, inflated `Sent` counters, incomplete served-range coverage, and cache files remaining after XDM reports completion.
+- Preserve the dev.4.1 compile fix: cache-cleanup idle checks and cleanup claims remain in a synchronous helper, so the spawned cleanup future does not hold a non-`Send` `MutexGuard` across an `await`.
+
+## 0.2.0-dev.4 (development snapshot)
+
+- Replace the cache cleanup dependency on HTTP response closure with a two-second quiet-body-activity window after verified full unique byte-range coverage. Retained completed response bodies no longer block cleanup; genuinely incomplete ranges still do. New GET/body activity restarts the quiet window.
+- Keep byte coverage as a merged union of unique ranges, so retries and overlapping XDM/Motrix requests cannot inflate completion progress. Preserve prior coverage only when re-fetched chunk digests still match the bytes already delivered.
+- Make cleanup scheduling race-safe against new GET requests and retry temporary filesystem removal failures.
+- Apply the same cancelled/removed/cleanup-started checks to GET and HEAD; cancelled completed transfers can no longer be reopened.
+- Invalidate response streams from failed transfer attempts. Preserve already-delivered byte coverage only when the corresponding Telegram chunks are re-fetched with matching SHA-256 digests.
+- Read each written Telegram chunk back from the cache and verify its SHA-256 before making that chunk available to HTTP responses. Snapshot a chunk digest before yielding any of its bytes so interrupted HTTP ranges are also protected across retries. Count `Sent` bytes only after a chunk is yielded to the HTTP body, including bytes from an earlier attempt.
+- Fall back to a normal full-file HTTP 200 response when a downloader asks for multiple byte ranges, rather than returning 416 for a valid but unsupported multi-range request.
+- Recover cleanly when a worker task ends unexpectedly without publishing a terminal progress state.
+
+## 0.2.0-dev.3 (development snapshot)
+
+- Record the final requested HTTP byte range immediately before yielding its last response chunk. This avoided missing the completion marker when an HTTP body was dropped immediately after its final chunk was consumed.
+- At this development stage, cache cleanup still waited for every tracked HTTP response to close; this was later replaced in dev.4 by verified content, complete unique-range coverage, and a two-second idle window.
+- Remove protocol, concurrency, and control-endpoint implementation notes from ordinary startup output; keep the useful server address, download links, and dashboard.
+- Remove an unused per-file dashboard formatter argument.
+
+## 0.2.0-dev.2 (development snapshot)
+
+- Record the final HTTP byte range immediately before yielding its last response chunk. This avoids missing the completion marker when an HTTP body is dropped immediately after its final chunk is consumed.
+- Keep cache cleanup independent per file: remove each cache only after the file is verified, all byte ranges have been served, and all tracked response bodies for that file have closed.
+- Make terminal dashboard states readable (Waiting, Downloading, Checking, Ready, Delivering, Completed, Paused, Failed, and Cancelled), and remove low-level request counters from ordinary status rows.
+- Leave the interactive search input empty to display up to 50 recent document files from Saved Messages, newest first.
+
 ## 0.2.0-dev.1 (development snapshot)
 
 - Begin the 0.2.0 download-integrity work: verify that the fetched Telegram document size matches the search metadata.

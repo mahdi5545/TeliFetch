@@ -5,7 +5,7 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
 if [[ "$(uname -s)" != "Linux" ]]; then
-    echo "TeliFetch 0.1.18 is packaged and documented for Linux." >&2
+    echo "TeliFetch 0.2.0 is packaged and documented for Linux." >&2
     echo "Other operating systems have not been validated by this release." >&2
     exit 1
 fi

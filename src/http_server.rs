@@ -7,7 +7,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
@@ -43,6 +43,7 @@ use crate::telegram::{self, SearchResult};
 const TELEGRAM_CHUNK_SIZE: u64 = 512 * 1024;
 const CACHE_READ_CHUNK: usize = 64 * 1024;
 const IDLE_PAUSE_AFTER: Duration = Duration::from_secs(1);
+const CACHE_CLEANUP_IDLE: Duration = Duration::from_secs(2);
 const MAX_CONCURRENT_TELEGRAM_REQUESTS: usize = 16;
 const MAX_CHUNK_RETRIES: usize = 4;
 const TELEGRAM_CHUNK_BATCH_SIZE: usize = 4;
@@ -80,8 +81,14 @@ struct TransferCache {
     stop_workers: AtomicBool,
     last_request_activity: StdMutex<Instant>,
     served_ranges: StdMutex<Vec<ByteRange>>,
+    // Snapshot the digest of every chunk that has contributed bytes to a
+    // completed HTTP response. These digests survive a Telegram retry so
+    // already-downloaded client data can be checked against the new attempt.
+    delivered_chunk_digests: StdMutex<Vec<Option<[u8; 32]>>>,
+    cache_cleanup_scheduled: AtomicBool,
     cache_cleanup_started: AtomicBool,
     cache_removed: AtomicBool,
+    generation: AtomicU64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -105,6 +112,26 @@ struct TransferProgress {
 struct ByteRange {
     start: u64,
     end: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkWaitAction {
+    /// The current Telegram chunk is available; continue serving the range.
+    Ready,
+    /// The current chunk is not ready yet; wait for another progress update.
+    Wait,
+    /// The transfer ended without producing the chunk requested by this range.
+    Failed,
+}
+
+fn chunk_wait_action(chunk_complete: bool, transfer_completed: bool) -> ChunkWaitAction {
+    if chunk_complete {
+        ChunkWaitAction::Ready
+    } else if transfer_completed {
+        ChunkWaitAction::Failed
+    } else {
+        ChunkWaitAction::Wait
+    }
 }
 
 impl Drop for TransferCache {
@@ -152,8 +179,11 @@ impl TransferCache {
             stop_workers: AtomicBool::new(false),
             last_request_activity: StdMutex::new(Instant::now()),
             served_ranges: StdMutex::new(Vec::new()),
+            delivered_chunk_digests: StdMutex::new(vec![None; chunk_count]),
+            cache_cleanup_scheduled: AtomicBool::new(false),
             cache_cleanup_started: AtomicBool::new(false),
             cache_removed: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
         })
     }
 
@@ -175,14 +205,80 @@ impl TransferCache {
                 .all(|chunk| chunk.load(Ordering::Acquire) == CHUNK_COMPLETE)
     }
 
+    #[cfg(test)]
     fn record_served_range(&self, range: ByteRange) {
+        // Unit tests can seed synthetic chunk digests; production reaches this
+        // path only after the actual Telegram chunks have been read back.
+        if self.size > 0 && range.start <= range.end && range.start < self.size {
+            let first = (range.start / TELEGRAM_CHUNK_SIZE) as usize;
+            let last = (range.end.min(self.size - 1) / TELEGRAM_CHUNK_SIZE) as usize;
+            let mut digests = self
+                .chunk_digests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for digest in digests.iter_mut().take(last + 1).skip(first) {
+                if digest.is_none() {
+                    *digest = Some([0; 32]);
+                }
+            }
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        let _ = self.record_served_range_for_generation(range, generation);
+    }
+
+    fn record_served_range_for_generation(&self, range: ByteRange, generation: u64) -> bool {
+        if self.size == 0 || range.start > range.end || range.start >= self.size {
+            return false;
+        }
+        let range = ByteRange {
+            start: range.start,
+            end: range.end.min(self.size - 1),
+        };
+        // Lock the range map before checking generation. Retry takes this same
+        // lock while advancing generation, so an old response either snapshots
+        // all relevant digests and records its range, or is rejected entirely.
         let mut ranges = self
             .served_ranges
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.generation.load(Ordering::Acquire) != generation {
+            return false;
+        }
+
+        let current_digests = self
+            .chunk_digests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let first_chunk = (range.start / TELEGRAM_CHUNK_SIZE) as usize;
+        let last_chunk = (range.end / TELEGRAM_CHUNK_SIZE) as usize;
+        let mut covered_digests = Vec::with_capacity(last_chunk - first_chunk + 1);
+        for index in first_chunk..=last_chunk {
+            let Some(digest) = current_digests.get(index).copied().flatten() else {
+                return false;
+            };
+            covered_digests.push((index, digest));
+        }
+
+        let mut delivered = self
+            .delivered_chunk_digests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (index, digest) in covered_digests {
+            let Some(saved) = delivered.get_mut(index) else {
+                return false;
+            };
+            if saved.is_none() {
+                *saved = Some(digest);
+            }
+        }
+        drop(delivered);
+
         ranges.push(range);
         ranges.sort_unstable_by_key(|item| item.start);
 
+        // Merge overlaps and adjacent ranges so duplicate/retried HTTP requests
+        // never inflate coverage beyond the number of unique file bytes.
         let mut merged: Vec<ByteRange> = Vec::with_capacity(ranges.len());
         for current in ranges.iter().copied() {
             if let Some(last) = merged.last_mut() {
@@ -194,6 +290,52 @@ impl TransferCache {
             merged.push(current);
         }
         *ranges = merged;
+        true
+    }
+
+    fn record_delivered_chunk_digest_for_generation(&self, index: usize, generation: u64) -> bool {
+        // Use the range-map mutex as the generation fence shared with retry.
+        // A byte chunk can be yielded even when its enclosing HTTP range is
+        // later interrupted, so capture its digest before yielding any bytes.
+        let _ranges = self
+            .served_ranges
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.generation.load(Ordering::Acquire) != generation {
+            return false;
+        }
+
+        let digest = self
+            .chunk_digests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(index)
+            .copied()
+            .flatten();
+        let Some(digest) = digest else {
+            return false;
+        };
+
+        let mut delivered = self
+            .delivered_chunk_digests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(saved) = delivered.get_mut(index) else {
+            return false;
+        };
+        if saved.is_none() {
+            *saved = Some(digest);
+        }
+        true
+    }
+
+    fn delivered_chunk_digest(&self, index: usize) -> Option<[u8; 32]> {
+        self.delivered_chunk_digests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(index)
+            .copied()
+            .flatten()
     }
 
     fn has_been_fully_served(&self) -> bool {
@@ -208,11 +350,28 @@ impl TransferCache {
     }
 
     fn is_ready_for_cache_cleanup(&self) -> bool {
-        let progress = self.progress.borrow();
-        progress.verified
+        // Do not hold a watch borrow while acquiring other mutexes: retry
+        // updates the progress channel after advancing the range generation.
+        let progress = self.progress.borrow().clone();
+        progress.completed
+            && progress.verified
+            && progress.bytes_downloaded == self.size
+            && self.all_chunks_complete()
+            // HTTP body slices are recorded incrementally as they are emitted.
+            // Once their merged union covers the file, an outstanding duplicate
+            // or overlapping response is no longer needed to obtain the file.
+            // Do not wait for every client response object/connection to close:
+            // the two-second body-activity window below is the quiescence gate.
             && !progress.cancelled
-            && progress.active_requests == 0
+            && !self.cancelled.load(Ordering::Acquire)
             && self.has_been_fully_served()
+    }
+
+    fn is_unavailable(&self, progress: &TransferProgress) -> bool {
+        progress.cancelled
+            || self.cancelled.load(Ordering::Acquire)
+            || self.cache_removed.load(Ordering::Acquire)
+            || self.cache_cleanup_started.load(Ordering::Acquire)
     }
 
     fn touch_request_activity(&self) {
@@ -228,11 +387,23 @@ struct ActiveRequestGuard(Arc<TransferCache>);
 
 impl ActiveRequestGuard {
     fn new(cache: Arc<TransferCache>) -> Self {
-        // Track the lifetime for cancellation/cleanup, but do not treat an
-        // open HTTP request as proof that the download manager is still
-        // consuming the response body. Some managers keep paused requests open.
+        // Track an HTTP range until it finishes or is abandoned. finish_range
+        // releases this guard before yielding the final body chunk, so retaining
+        // an already-completed body object does not keep the range active.
         cache.update(|state| state.active_requests += 1);
         Self(cache)
+    }
+
+    fn finish_range(self, range: ByteRange, generation: u64) -> bool {
+        // The final range completion is itself HTTP activity and starts a fresh
+        // quiet window, including when a body implementation drops immediately.
+        self.0.touch_request_activity();
+        // Commit the completed range and all chunk digests under the retry
+        // generation fence before the final response chunk is yielded.
+        let committed = self.0.record_served_range_for_generation(range, generation);
+        // `self` is dropped on return; its Drop implementation decrements the
+        // active-request count and schedules per-file cache cleanup if eligible.
+        committed
     }
 }
 
@@ -405,11 +576,6 @@ pub async fn serve_many(
 
     println!();
     println!("Server is running at http://{address}. Press Ctrl+C to stop it.");
-    println!("All requested files can download concurrently; the download manager controls file-level concurrency.");
-    println!("Telegram downloads use parallel 512 KiB chunks (up to {workers_per_file} workers per file, with {MAX_CONCURRENT_TELEGRAM_REQUESTS} requests globally).");
-    println!("Pausing the download manager should pause Telegram fetching after its HTTP requests close (about 1 second idle).");
-    println!("For explicit manual control, POST to the per-file Control URL with /pause, /resume, or /cancel.");
-    println!("When attached to a terminal, the dashboard groups large selections to keep status output compact.");
     io::stdout().flush().ok();
 
     let dashboard_entries = status_entries.clone();
@@ -483,10 +649,15 @@ async fn download_get(
     };
 
     let snapshot = entry.cache.progress.borrow().clone();
-    if snapshot.cancelled
-        || entry.cache.cache_removed.load(Ordering::Acquire)
-        || entry.cache.cache_cleanup_started.load(Ordering::Acquire)
-    {
+    if entry.cache.is_unavailable(&snapshot) {
+        return StatusCode::GONE.into_response();
+    }
+    // A new GET is activity even before Hyper starts polling its response body.
+    // This closes the race where a cleanup timer could delete the cache between
+    // request acceptance and the first body poll.
+    entry.cache.touch_request_activity();
+    let snapshot = entry.cache.progress.borrow().clone();
+    if entry.cache.is_unavailable(&snapshot) {
         return StatusCode::GONE.into_response();
     }
 
@@ -496,10 +667,15 @@ async fn download_get(
     }
 
     let selected_range = match request_headers.get(header::RANGE) {
-        Some(value) => match value.to_str().ok().and_then(|value| parse_range(value, size)) {
-            Some(range) => Some(range),
-            None => return range_not_satisfiable(size),
-        },
+        Some(value) => {
+            let Ok(value) = value.to_str() else {
+                return range_not_satisfiable(size);
+            };
+            match select_http_range(value, size) {
+                Ok(range) => range,
+                Err(()) => return range_not_satisfiable(size),
+            }
+        }
         None => None,
     };
 
@@ -527,17 +703,17 @@ async fn download_get(
     }
 
     let mut progress_rx = cache.progress.subscribe();
-    let progress_tx = cache.progress.clone();
     let cache_path = cache.path.clone();
     let demand_cache = Arc::clone(&cache);
     let transfer_state = state.clone();
     let transfer_entry = Arc::clone(&entry);
 
     let stream = async_stream::stream! {
-        let _active_guard = active_guard;
+        let mut active_guard = Some(active_guard);
         // Start fetching only when the HTTP response body is first polled.
         // DemandStream refreshes the activity timestamp on every Hyper poll.
         ensure_transfer_started(&transfer_state, Arc::clone(&transfer_entry));
+        let request_generation = cache.generation.load(Ordering::Acquire);
 
         let mut file = match File::open(&cache_path).await {
             Ok(file) => file,
@@ -552,6 +728,10 @@ async fn download_get(
         let mut buffer = vec![0u8; CACHE_READ_CHUNK];
 
         while remaining > 0 {
+            if cache.generation.load(Ordering::Acquire) != request_generation {
+                yield Err::<Bytes, io::Error>(io::Error::other("The transfer was restarted after an earlier failure; retry the download request"));
+                break;
+            }
             let snapshot = progress_rx.borrow().clone();
             if snapshot.cancelled {
                 yield Err::<Bytes, io::Error>(io::Error::other("Download was cancelled"));
@@ -584,29 +764,94 @@ async fn download_get(
                     }
                 };
 
+                if cache.generation.load(Ordering::Acquire) != request_generation {
+                    yield Err::<Bytes, io::Error>(io::Error::other("The transfer was restarted while reading the cache; retry the download request"));
+                    break;
+                }
+
+                // Record each exact byte slice before yielding it. XDM and
+                // similar download managers may abandon/retry an individual
+                // Range after already consuming useful data from that response.
+                // Recording only the whole Range at EOF loses those bytes and
+                // can leave permanent holes in the server's coverage map even
+                // after the downloader has assembled the complete file.
+                let slice_start = position;
+                let slice_end = position + read as u64 - 1;
+                if !cache.record_delivered_chunk_digest_for_generation(
+                    chunk_index,
+                    request_generation,
+                ) {
+                    yield Err::<Bytes, io::Error>(io::Error::other("The transfer was restarted before the HTTP chunk could be delivered; retry the download request"));
+                    break;
+                }
+                if !cache.record_served_range_for_generation(
+                    ByteRange { start: slice_start, end: slice_end },
+                    request_generation,
+                ) {
+                    yield Err::<Bytes, io::Error>(io::Error::other("The transfer was restarted before the HTTP byte slice could be recorded; retry the download request"));
+                    break;
+                }
+
                 position += read as u64;
                 remaining -= read as u64;
-                progress_tx.send_modify(|progress| progress.bytes_served += read as u64);
-                yield Ok::<Bytes, io::Error>(Bytes::copy_from_slice(&buffer[..read]));
-                continue;
+                let response_chunk = Bytes::copy_from_slice(&buffer[..read]);
+                cache.update(|progress| {
+                    progress.bytes_served = progress.bytes_served.saturating_add(read as u64);
+                });
+
+                // Coverage may become complete across multiple partial,
+                // overlapping, or retried HTTP requests. Start the idle-window
+                // cleanup as soon as the last unique slice is emitted; it must
+                // not depend on one response reaching EOF.
+                schedule_cache_cleanup(Arc::clone(&cache));
+
+                if remaining == 0 {
+                    // Release the cache file descriptor before yielding the
+                    // final bytes. Existing open descriptors remain readable
+                    // after unlink on Unix, and a retained body object must not
+                    // keep the cache pathname alive indefinitely.
+                    drop(file);
+                    let Some(guard) = active_guard.take() else {
+                        yield Err::<Bytes, io::Error>(io::Error::other("HTTP response range was already finalized"));
+                        break;
+                    };
+                    if !guard.finish_range(ByteRange { start, end }, request_generation) {
+                        yield Err::<Bytes, io::Error>(io::Error::other("The transfer was restarted before the HTTP range completed; retry the download request"));
+                        break;
+                    }
+                    yield Ok::<Bytes, io::Error>(response_chunk);
+                    break;
+                }
+
+                yield Ok::<Bytes, io::Error>(response_chunk);
             }
 
-            if snapshot.completed {
-                let message = snapshot.error.unwrap_or_else(|| "Telegram download finished before the requested range became available".to_owned());
-                yield Err::<Bytes, io::Error>(io::Error::other(message));
-                break;
-            }
-
-            if progress_rx.changed().await.is_err() {
-                break;
+            // A completed Telegram transfer is not an error while the chunk
+            // currently being served is already complete. The old unconditional
+            // snapshot.completed check ran after every 64 KiB yield and aborted
+            // otherwise-valid HTTP ranges as soon as Telegram finished fetching
+            // the whole file. Some download managers then retried those ranges,
+            // inflating Sent bytes while leaving served-range coverage incomplete.
+            match chunk_wait_action(cache.is_chunk_complete(chunk_index), snapshot.completed) {
+                ChunkWaitAction::Ready => {
+                    // The current chunk was served (or remains available); move
+                    // on to the next read/Telegram chunk without waiting.
+                }
+                ChunkWaitAction::Wait => {
+                    if progress_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                ChunkWaitAction::Failed => {
+                    let message = snapshot.error.unwrap_or_else(|| {
+                        "Telegram download finished before the requested range became available".to_owned()
+                    });
+                    yield Err::<Bytes, io::Error>(io::Error::other(message));
+                    break;
+                }
             }
         }
 
-        // Mark a byte range as delivered only after the body stream has emitted
-        // every byte in it. If the client disconnects early, this point is not reached.
-        if remaining == 0 {
-            cache.record_served_range(ByteRange { start, end });
-        }
     };
 
     let stream = DemandStream {
@@ -641,7 +886,14 @@ async fn download_head(
     };
 
     let progress = entry.cache.progress.borrow().clone();
-    if progress.cancelled {
+    if entry.cache.is_unavailable(&progress) {
+        return StatusCode::GONE.into_response();
+    }
+    // HEAD is commonly used by download managers to probe the resource before
+    // opening GET ranges. Treat it as activity so cleanup cannot race that flow.
+    entry.cache.touch_request_activity();
+    let progress = entry.cache.progress.borrow().clone();
+    if entry.cache.is_unavailable(&progress) {
         return StatusCode::GONE.into_response();
     }
 
@@ -682,7 +934,8 @@ async fn download_control(
 
     match action.as_str() {
         "pause" => {
-            if entry.cache.cancelled.load(Ordering::Acquire) {
+            let progress = entry.cache.progress.borrow().clone();
+            if entry.cache.is_unavailable(&progress) {
                 return StatusCode::GONE.into_response();
             }
             entry.cache.manual_paused.store(true, Ordering::Release);
@@ -690,7 +943,8 @@ async fn download_control(
             (StatusCode::OK, "Pause requested; in-flight Telegram chunks will finish before workers pause").into_response()
         }
         "resume" => {
-            if entry.cache.cancelled.load(Ordering::Acquire) {
+            let progress = entry.cache.progress.borrow().clone();
+            if entry.cache.is_unavailable(&progress) {
                 return StatusCode::GONE.into_response();
             }
             entry.cache.manual_paused.store(false, Ordering::Release);
@@ -729,6 +983,7 @@ fn ensure_transfer_started(state: &DownloadState, entry: Arc<DownloadEntry>) {
 
     if entry.cache.cancelled.load(Ordering::Acquire)
         || entry.cache.cache_removed.load(Ordering::Acquire)
+        || entry.cache.cache_cleanup_started.load(Ordering::Acquire)
     {
         return;
     }
@@ -740,33 +995,26 @@ fn ensure_transfer_started(state: &DownloadState, entry: Arc<DownloadEntry>) {
 
         // A successful transfer remains available for additional HTTP Range
         // requests. A failed transfer can be retried when the download manager
-        // opens a fresh GET using the same URL.
-        if entry.cache.progress.borrow().error.is_none() {
+        // opens a fresh GET using the same URL. Also recover if the task ended
+        // unexpectedly (for example, because a worker task panicked) before it
+        // could publish a terminal progress state.
+        let finished = entry.cache.progress.borrow().clone();
+        if finished.completed && finished.error.is_none() {
             return;
+        }
+        if finished.error.is_none() {
+            entry.cache.update(|progress| {
+                progress.completed = true;
+                progress.fetching = false;
+                progress.paused = false;
+                progress.verifying = false;
+                progress.verified = false;
+                progress.error = Some("Telegram transfer task stopped unexpectedly".to_owned());
+            });
         }
 
         task.take();
-        for chunk in &entry.cache.chunks {
-            chunk.store(CHUNK_PENDING, Ordering::Release);
-        }
-        entry
-            .cache
-            .chunk_digests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .fill(None);
-        entry.cache.stop_workers.store(false, Ordering::Release);
-        entry.cache.manual_paused.store(false, Ordering::Release);
-        entry.cache.update(|progress| {
-            progress.fetching = false;
-            progress.paused = false;
-            progress.verifying = false;
-            progress.verified = false;
-            progress.completed = false;
-            progress.bytes_downloaded = 0;
-            progress.sha256 = None;
-            progress.error = None;
-        });
+        reset_failed_transfer_for_retry(&entry.cache);
     }
 
     let state = state.clone();
@@ -796,6 +1044,44 @@ fn ensure_transfer_started(state: &DownloadState, entry: Arc<DownloadEntry>) {
         }
         schedule_cache_cleanup(Arc::clone(&worker_entry.cache));
     }));
+}
+
+fn reset_failed_transfer_for_retry(cache: &TransferCache) {
+    // Invalidate response streams from the failed attempt. Previously completed
+    // ranges stay recorded, but their saved chunk digests must match the retry.
+    {
+        let _served_ranges = cache
+            .served_ranges
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.generation.fetch_add(1, Ordering::AcqRel);
+    }
+    for chunk in &cache.chunks {
+        chunk.store(CHUNK_PENDING, Ordering::Release);
+    }
+    cache
+        .chunk_digests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .fill(None);
+    // Keep previously delivered byte ranges and their digest snapshots. The
+    // external downloader may already have those bytes; the new Telegram
+    // attempt must prove that every previously delivered chunk is identical.
+    cache.stop_workers.store(false, Ordering::Release);
+    cache.manual_paused.store(false, Ordering::Release);
+    cache.touch_request_activity();
+    cache.update(|progress| {
+        progress.fetching = false;
+        progress.paused = false;
+        progress.verifying = false;
+        progress.verified = false;
+        progress.completed = false;
+        progress.bytes_downloaded = 0;
+        // bytes_served is cumulative across attempts because those bytes were
+        // already handed to the external downloader in an earlier attempt.
+        progress.sha256 = None;
+        progress.error = None;
+    });
 }
 
 async fn fetch_file_to_cache(state: &DownloadState, entry: &DownloadEntry) -> Result<String> {
@@ -1159,6 +1445,15 @@ async fn download_chunk_worker(
                 return Ok(());
             }
 
+            let chunk_digest: [u8; 32] = Sha256::digest(&bytes).into();
+            if let Some(previous_digest) = cache.delivered_chunk_digest(chunk_index) {
+                if previous_digest != chunk_digest {
+                    bail!(
+                        "Telegram file content changed during retry in chunk {}; previously delivered bytes cannot be safely resumed. Remove the partial output and start a fresh download",
+                        chunk_index + 1
+                    );
+                }
+            }
             {
                 let mut file = cache_file.lock().await;
                 file.seek(std::io::SeekFrom::Start(offset))
@@ -1167,9 +1462,25 @@ async fn download_chunk_worker(
                 file.write_all(&bytes)
                     .await
                     .context("Could not write Telegram chunk to the local cache")?;
+                file.flush()
+                    .await
+                    .context("Could not flush a Telegram chunk to the local cache")?;
+
+                // Do not expose a chunk to an HTTP client until the bytes can be
+                // read back from disk and match the received Telegram payload.
+                file.seek(std::io::SeekFrom::Start(offset))
+                    .await
+                    .context("Could not rewind a cache chunk for readback verification")?;
+                let mut readback = vec![0u8; expected_len];
+                file.read_exact(&mut readback)
+                    .await
+                    .context("Could not read back a written Telegram chunk")?;
+                let readback_digest: [u8; 32] = Sha256::digest(&readback).into();
+                if readback_digest != chunk_digest {
+                    bail!("Download cache readback verification failed for chunk {}", chunk_index + 1);
+                }
             }
 
-            let chunk_digest: [u8; 32] = Sha256::digest(&bytes).into();
             if let Some(saved_digest) = cache
                 .chunk_digests
                 .lock()
@@ -1273,6 +1584,18 @@ fn add_download_headers(
     }
 }
 
+fn select_http_range(header_value: &str, size: u64) -> Result<Option<ByteRange>, ()> {
+    let Some((unit, ranges)) = header_value.split_once('=') else {
+        return Err(());
+    };
+    if !unit.trim().eq_ignore_ascii_case("bytes") || ranges.contains(',') {
+        // Unknown range units and unsupported multi-range requests are ignored.
+        return Ok(None);
+    }
+    let normalized = format!("bytes={}", ranges.trim());
+    parse_range(&normalized, size).map(Some).ok_or(())
+}
+
 fn parse_range(header_value: &str, size: u64) -> Option<ByteRange> {
     let value = header_value.strip_prefix("bytes=")?;
     if value.contains(',') || size == 0 {
@@ -1337,7 +1660,7 @@ fn safe_filename(name: &str) -> String {
     }
 }
 
-fn status_line(entry: &DownloadEntry, download_speed: f64, served_speed: f64) -> String {
+fn status_line(entry: &DownloadEntry, download_speed: f64) -> String {
     let progress = entry.cache.progress.borrow().clone();
     let percentage = if entry.size == 0 {
         0
@@ -1347,35 +1670,49 @@ fn status_line(entry: &DownloadEntry, download_speed: f64, served_speed: f64) ->
     let filled = percentage * 8 / 100;
     let bar = format!("{}{}", "#".repeat(filled), ".".repeat(8 - filled));
 
-    let state = progress_state(&progress);
+    let state = entry_state(entry, &progress);
 
     format!(
-        "[{bar}] {percentage:>3}% {}/{} {} TX:{} {} {}tg {state} | {}",
+        "[{bar}] {percentage:>3}% {}/{} | {state} | Telegram {} | Sent {} | {}",
         format_size_compact(progress.bytes_downloaded),
         format_size_compact(entry.size),
         format_rate_compact(download_speed),
         format_size_compact(progress.bytes_served),
-        format_rate_compact(served_speed),
-        progress.active_telegram_requests,
         terminal_safe_text(&entry.file_name),
     )
 }
 
 fn progress_state(progress: &TransferProgress) -> &'static str {
     if progress.error.is_some() {
-        "ERROR"
+        "Failed"
     } else if progress.cancelled {
-        "CANCEL"
-    } else if progress.completed && progress.verified {
-        "DONE"
+        "Cancelled"
     } else if progress.verifying {
-        "VERIFY"
+        "Checking"
     } else if progress.paused {
-        "PAUSE"
+        "Paused"
     } else if progress.fetching {
-        "FETCH"
+        "Downloading"
     } else {
-        "WAIT"
+        "Waiting"
+    }
+}
+
+fn entry_state(entry: &DownloadEntry, progress: &TransferProgress) -> &'static str {
+    if progress.error.is_some() || progress.cancelled {
+        return progress_state(progress);
+    }
+
+    if progress.completed && progress.verified {
+        if entry.cache.has_been_fully_served() {
+            "Completed"
+        } else if progress.bytes_served > 0 {
+            "Delivering"
+        } else {
+            "Ready"
+        }
+    } else {
+        progress_state(progress)
     }
 }
 
@@ -1399,7 +1736,7 @@ fn dashboard_group_line(
     let mut total_downloaded = 0u64;
     let mut download_speed = 0.0;
     let mut served_speed = 0.0;
-    let mut counts = [0usize; 6]; // DONE, FETCH, PAUSE, WAIT, VERIFY, ERROR/CANCEL
+    let mut counts = [0usize; 9];
 
     for (offset, entry) in entries.iter().enumerate() {
         let progress = entry.cache.progress.borrow().clone();
@@ -1408,13 +1745,17 @@ fn dashboard_group_line(
         download_speed += download_speeds.get(first_index + offset).copied().unwrap_or_default();
         served_speed += served_speeds.get(first_index + offset).copied().unwrap_or_default();
 
-        let bucket = match progress_state(&progress) {
-            "DONE" => 0,
-            "FETCH" => 1,
-            "PAUSE" => 2,
-            "WAIT" => 3,
-            "VERIFY" => 4,
-            _ => 5,
+        let bucket = match entry_state(entry, &progress) {
+            "Completed" => 0,
+            "Delivering" => 1,
+            "Ready" => 2,
+            "Downloading" => 3,
+            "Paused" => 4,
+            "Waiting" => 5,
+            "Checking" => 6,
+            "Failed" => 7,
+            "Cancelled" => 8,
+            _ => unreachable!("entry_state returned an unsupported dashboard state"),
         };
         counts[bucket] += 1;
     }
@@ -1429,12 +1770,15 @@ fn dashboard_group_line(
     let last_index = first_index + entries.len();
     let mut summary = Vec::new();
     for (label, count) in [
-        ("DONE", counts[0]),
-        ("FETCH", counts[1]),
-        ("PAUSE", counts[2]),
-        ("WAIT", counts[3]),
-        ("VERIFY", counts[4]),
-        ("ERR/CANCEL", counts[5]),
+        ("Completed", counts[0]),
+        ("Delivering", counts[1]),
+        ("Ready", counts[2]),
+        ("Downloading", counts[3]),
+        ("Paused", counts[4]),
+        ("Waiting", counts[5]),
+        ("Checking", counts[6]),
+        ("Failed", counts[7]),
+        ("Cancelled", counts[8]),
     ] {
         if count > 0 {
             summary.push(format!("{count} {label}"));
@@ -1442,15 +1786,15 @@ fn dashboard_group_line(
     }
 
     format!(
-        "FILES {:03}-{:03} [{bar}] {:>3}% {}/{} DL:{} TX:{} | {}",
+        "Files {:03}-{:03} [{bar}] {:>3}% {}/{} | {} | Telegram {} | Sent {}",
         first_index + 1,
         last_index,
         percentage,
         format_size_compact(total_downloaded),
         format_size_compact(total_size),
+        summary.join(" "),
         format_rate_compact(download_speed),
         format_rate_compact(served_speed),
-        summary.join(" "),
     )
 }
 
@@ -1492,6 +1836,8 @@ async fn status_dashboard(
         let mut total_error = 0usize;
         let mut total_paused = 0usize;
         let mut total_fetching = 0usize;
+        let mut total_checking = 0usize;
+        let mut total_delivering = 0usize;
         let mut total_telegram_speed = 0.0;
         let mut total_http_speed = 0.0;
 
@@ -1512,11 +1858,13 @@ async fn status_dashboard(
             total_downloaded = total_downloaded.saturating_add(progress.bytes_downloaded.min(entry.size));
             total_telegram_speed += download_speeds[index];
             total_http_speed += served_speeds[index];
-            match progress_state(&progress) {
-                "DONE" => total_done += 1,
-                "ERROR" | "CANCEL" => total_error += 1,
-                "PAUSE" => total_paused += 1,
-                "FETCH" | "VERIFY" => total_fetching += 1,
+            match entry_state(entry, &progress) {
+                "Completed" => total_done += 1,
+                "Failed" | "Cancelled" => total_error += 1,
+                "Paused" => total_paused += 1,
+                "Downloading" => total_fetching += 1,
+                "Checking" => total_checking += 1,
+                "Delivering" => total_delivering += 1,
                 _ => {}
             }
         }
@@ -1528,21 +1876,23 @@ async fn status_dashboard(
         };
         let mut rows = Vec::new();
         rows.push(format!(
-            "TeliFetch | FILES:{} DONE:{} PAUSE:{} ERROR:{} | TOTAL:{} DOWNLOADED:{} REMAINING:{} | {}%",
+            "TeliFetch | Files: {} | Completed: {} | Downloading: {} | Checking: {} | Sending: {} | Paused: {} | Failed/Cancelled: {}",
             entries.len(),
             total_done,
+            total_fetching,
+            total_checking,
+            total_delivering,
             total_paused,
             total_error,
+        ));
+        rows.push(format!(
+            "Total: {} | Downloaded: {} | Remaining: {} | Progress: {}% | Telegram: {} | Sent: {}",
             format_size_compact(total_size),
             format_size_compact(total_downloaded),
             format_size_compact(total_size.saturating_sub(total_downloaded)),
             total_percentage,
-        ));
-        rows.push(format!(
-            "TELEGRAM:{} | HTTP:{} | ACTIVE:{}",
             format_rate_compact(total_telegram_speed),
             format_rate_compact(total_http_speed),
-            total_fetching,
         ));
 
         let group_size = dashboard_group_size(entries.len());
@@ -1550,11 +1900,7 @@ async fn status_dashboard(
             let end = (start + group_size).min(entries.len());
             let group = &entries[start..end];
             if group_size == 1 {
-                rows.push(status_line(
-                    &group[0],
-                    download_speeds[start],
-                    served_speeds[start],
-                ));
+                rows.push(status_line(&group[0], download_speeds[start]));
             } else {
                 rows.push(dashboard_group_line(
                     group,
@@ -1658,29 +2004,129 @@ fn terminal_columns() -> usize {
 }
 
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheCleanupDecision {
+    NotIdle,
+    NotReady,
+    AlreadyClaimed,
+    Claimed,
+}
+
+// Keep the std::sync::MutexGuard entirely inside this synchronous helper.
+// A guard must never become part of the future passed to tokio::spawn,
+// because MutexGuard is not Send on this platform/toolchain.
+fn claim_cache_cleanup_if_idle(cache: &TransferCache) -> CacheCleanupDecision {
+    let last_activity = cache
+        .last_request_activity
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    if last_activity.elapsed() < CACHE_CLEANUP_IDLE {
+        return CacheCleanupDecision::NotIdle;
+    }
+    if !cache.is_ready_for_cache_cleanup() {
+        return CacheCleanupDecision::NotReady;
+    }
+
+    match cache.cache_cleanup_started.compare_exchange(
+        false,
+        true,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => CacheCleanupDecision::Claimed,
+        Err(_) => CacheCleanupDecision::AlreadyClaimed,
+    }
+}
+
 fn schedule_cache_cleanup(cache: Arc<TransferCache>) {
     if !cache.is_ready_for_cache_cleanup()
-        || cache.cache_cleanup_started.swap(true, Ordering::AcqRel)
+        || cache.cache_cleanup_scheduled.swap(true, Ordering::AcqRel)
     {
         return;
     }
 
     tokio::spawn(async move {
-        match tokio::fs::remove_file(&cache.path).await {
-            Ok(()) => {
-                cache.cache_removed.store(true, Ordering::Release);
+        loop {
+            if cache.cache_removed.load(Ordering::Acquire)
+                || cache.cache_cleanup_started.load(Ordering::Acquire)
+                || !cache.is_ready_for_cache_cleanup()
+            {
+                break;
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                cache.cache_removed.store(true, Ordering::Release);
+
+            // The coverage map is updated for every byte slice emitted to the
+            // HTTP body, including slices from a Range later abandoned by XDM.
+            // Once the union covers the complete verified file, an outstanding
+            // duplicate/overlap body is not required for file completeness.
+            // Require a quiet body-poll window before unlinking the cache.
+            let notified = cache.notify.notified();
+            let idle_for = cache
+                .last_request_activity
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .elapsed();
+            if idle_for < CACHE_CLEANUP_IDLE {
+                tokio::select! {
+                    _ = time::sleep(CACHE_CLEANUP_IDLE.saturating_sub(idle_for)) => {},
+                    _ = notified => {},
+                }
+                continue;
             }
-            Err(error) => {
-                cache.cache_cleanup_started.store(false, Ordering::Release);
-                eprintln!("Warning: could not remove completed download cache: {error}");
+
+            // Serialize the final idle check with touch_request_activity(). The
+            // synchronous helper owns and drops its MutexGuard before this async
+            // task reaches any await point, keeping the spawned future Send.
+            match claim_cache_cleanup_if_idle(&cache) {
+                CacheCleanupDecision::NotIdle => continue,
+                CacheCleanupDecision::NotReady
+                | CacheCleanupDecision::AlreadyClaimed => break,
+                CacheCleanupDecision::Claimed => {}
             }
+
+            let mut attempt = 0u64;
+            let removal_result: io::Result<()> = loop {
+                match tokio::fs::remove_file(&cache.path).await {
+                    Ok(()) => break Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => break Ok(()),
+                    Err(_) if attempt < 4 => {
+                        attempt += 1;
+                        time::sleep(Duration::from_millis(100 * attempt)).await;
+                    }
+                    Err(error) => break Err(error),
+                }
+            };
+
+            match removal_result {
+                Ok(()) => {
+                    cache.cache_removed.store(true, Ordering::Release);
+                }
+                Err(error) => {
+                    cache.cache_cleanup_started.store(false, Ordering::Release);
+                    eprintln!("Warning: could not remove completed download cache; will retry: {error}");
+                    // A transient filesystem error must not defer cleanup until
+                    // application shutdown. Re-enter the quiet-window check.
+                    time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        cache.cache_cleanup_scheduled.store(false, Ordering::Release);
+
+        // A Retry can make the cache temporarily unverified while this task is
+        // sleeping. If the new attempt completed just as this task was exiting,
+        // re-check after clearing the scheduled flag so the completion event is
+        // not lost to a compare-and-swap race.
+        if !cache.cache_removed.load(Ordering::Acquire)
+            && !cache.cache_cleanup_started.load(Ordering::Acquire)
+            && cache.is_ready_for_cache_cleanup()
+        {
+            schedule_cache_cleanup(cache);
         }
     });
 }
-
 
 async fn cleanup_caches(state: &DownloadState) {
     let mut entries = Vec::new();
@@ -1819,12 +2265,47 @@ mod tests {
     use super::{
         ByteRange, DownloadEntry, TELEGRAM_CHUNK_SIZE, TransferCache, cancel_transfer,
         chunk_count, dashboard_group_size, format_rate_compact, format_size_compact,
-        has_recent_http_demand, chunk_batch_end, parse_range, recommended_batch_size,
+        has_recent_http_demand, chunk_batch_end, chunk_wait_action, ChunkWaitAction, parse_range, recommended_batch_size,
+        reset_failed_transfer_for_retry, select_http_range,
         retry_delay, safe_filename, status_line, terminal_safe_text, wrap_display_line,
-        IDLE_PAUSE_AFTER,
+        IDLE_PAUSE_AFTER, CACHE_CLEANUP_IDLE,
         MAX_CONCURRENT_TELEGRAM_REQUESTS, TELEGRAM_CHUNK_BATCH_SIZE,
     };
     use std::{sync::Arc, time::Duration};
+
+    fn mark_cache_verified(cache: &TransferCache) {
+        for chunk in &cache.chunks {
+            chunk.store(super::CHUNK_COMPLETE, std::sync::atomic::Ordering::Release);
+        }
+        let mut digests = cache.chunk_digests.lock().unwrap();
+        for digest in digests.iter_mut() {
+            if digest.is_none() {
+                *digest = Some([0; 32]);
+            }
+        }
+        drop(digests);
+        cache.update(|progress| {
+            progress.completed = true;
+            progress.verified = true;
+            progress.bytes_downloaded = cache.size;
+        });
+    }
+
+    #[test]
+    fn completed_transfer_keeps_serving_chunks_that_are_already_complete() {
+        // Regression for XDM/Motrix retries: Telegram may finish the whole
+        // cache while an HTTP range still has more than one 64 KiB response
+        // chunk to emit. Completion is an error only when the *current*
+        // requested Telegram chunk is unavailable.
+        assert_eq!(
+            chunk_wait_action(true, true),
+            ChunkWaitAction::Ready,
+            "a completed transfer must not abort an already-complete HTTP chunk",
+        );
+        assert_eq!(chunk_wait_action(true, false), ChunkWaitAction::Ready);
+        assert_eq!(chunk_wait_action(false, false), ChunkWaitAction::Wait);
+        assert_eq!(chunk_wait_action(false, true), ChunkWaitAction::Failed);
+    }
 
     #[test]
     fn dashboard_groups_many_files_without_pagination() {
@@ -1869,22 +2350,177 @@ mod tests {
     }
 
     #[test]
-    fn cache_cleanup_requires_verified_full_delivery_and_no_active_requests() {
+    fn cache_cleanup_requires_the_exact_verified_telegram_size() {
+        let cache = TransferCache::new(100).unwrap();
+        cache.record_served_range(ByteRange { start: 0, end: 99 });
+        for chunk in &cache.chunks {
+            chunk.store(super::CHUNK_COMPLETE, std::sync::atomic::Ordering::Release);
+        }
+        cache.update(|progress| {
+            progress.completed = true;
+            progress.verified = true;
+            progress.bytes_downloaded = 99;
+        });
+        assert!(!cache.is_ready_for_cache_cleanup());
+
+        cache.update(|progress| progress.bytes_downloaded = 100);
+        assert!(cache.is_ready_for_cache_cleanup());
+    }
+
+    #[test]
+    fn cache_cleanup_requires_verified_unique_coverage_not_response_drop() {
         let cache = TransferCache::new(100).unwrap();
         cache.record_served_range(ByteRange { start: 0, end: 99 });
 
         assert!(!cache.is_ready_for_cache_cleanup());
-        cache.update(|progress| {
-            progress.verified = true;
-            progress.active_requests = 1;
-        });
-        assert!(!cache.is_ready_for_cache_cleanup());
-
-        cache.update(|progress| progress.active_requests = 0);
+        mark_cache_verified(&cache);
+        // A downloader may retain a completed/duplicate body object. Once the
+        // entire unique byte range has been emitted, that object is not a gate.
+        cache.update(|progress| progress.active_requests = 7);
         assert!(cache.is_ready_for_cache_cleanup());
 
         cache.update(|progress| progress.cancelled = true);
         assert!(!cache.is_ready_for_cache_cleanup());
+    }
+
+    #[tokio::test]
+    async fn cache_cleanup_uses_idle_window_not_http_response_drop() {
+        use super::{ActiveRequestGuard, schedule_cache_cleanup};
+
+        let cache = Arc::new(TransferCache::new(100).unwrap());
+        let path = cache.path.clone();
+        cache.record_served_range(ByteRange { start: 0, end: 99 });
+        mark_cache_verified(&cache);
+        cache.touch_request_activity();
+        let generation = cache.generation.load(std::sync::atomic::Ordering::Acquire);
+        let guard = ActiveRequestGuard::new(Arc::clone(&cache));
+        assert_eq!(cache.progress.borrow().active_requests, 1);
+        guard.finish_range(ByteRange { start: 0, end: 99 }, generation);
+        assert_eq!(cache.progress.borrow().active_requests, 0);
+        schedule_cache_cleanup(Arc::clone(&cache));
+
+        // XDM-like behavior: the response body object can remain allocated
+        // after its requested range is complete. finish_range has already
+        // released the guard, so this must not block cache cleanup.
+        tokio::time::sleep(CACHE_CLEANUP_IDLE + Duration::from_millis(150)).await;
+        assert!(cache.cache_removed.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn partial_ranges_from_multiple_requests_complete_coverage_without_waiting_for_eof() {
+        use super::{ActiveRequestGuard, schedule_cache_cleanup};
+
+        let cache = Arc::new(TransferCache::new(100).unwrap());
+        let path = cache.path.clone();
+        mark_cache_verified(&cache);
+        cache.touch_request_activity();
+
+        // Keep a request guard alive to model an XDM response that has not
+        // reached the end of its originally requested HTTP Range.
+        let guard = ActiveRequestGuard::new(Arc::clone(&cache));
+        cache.record_served_range(ByteRange { start: 0, end: 48 });
+        schedule_cache_cleanup(Arc::clone(&cache));
+        tokio::time::sleep(CACHE_CLEANUP_IDLE + Duration::from_millis(100)).await;
+        assert!(path.exists());
+
+        // Another response supplies the missing interval. The union now covers
+        // the complete file, so a lingering response object is no longer a
+        // reason to retain the cache pathname.
+        cache.touch_request_activity();
+        cache.record_served_range(ByteRange { start: 49, end: 99 });
+        schedule_cache_cleanup(Arc::clone(&cache));
+        tokio::time::timeout(CACHE_CLEANUP_IDLE + Duration::from_secs(1), async {
+            while !cache.cache_removed.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("cache cleanup did not run after multi-request byte coverage completed");
+        assert!(cache.progress.borrow().active_requests > 0);
+        assert!(!path.exists());
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn new_http_activity_restarts_the_cleanup_idle_window() {
+        use super::schedule_cache_cleanup;
+
+        let cache = Arc::new(TransferCache::new(100).unwrap());
+        let path = cache.path.clone();
+        cache.record_served_range(ByteRange { start: 0, end: 99 });
+        mark_cache_verified(&cache);
+        cache.touch_request_activity();
+        schedule_cache_cleanup(Arc::clone(&cache));
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        cache.touch_request_activity();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(!cache.cache_removed.load(std::sync::atomic::Ordering::Acquire));
+        assert!(path.exists());
+
+        tokio::time::timeout(CACHE_CLEANUP_IDLE + Duration::from_secs(1), async {
+            while !cache.cache_removed.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("cache cleanup did not resume after the idle window");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn completed_file_caches_are_removed_independently() {
+        use super::schedule_cache_cleanup;
+
+        let first = Arc::new(TransferCache::new(100).unwrap());
+        let second = Arc::new(TransferCache::new(100).unwrap());
+        let first_path = first.path.clone();
+        let second_path = second.path.clone();
+
+        for cache in [&first, &second] {
+            cache.record_served_range(ByteRange { start: 0, end: 99 });
+            mark_cache_verified(cache);
+        }
+        // A retained completed response object is not counted as an active
+        // range; the final-range guard is released before its final body yield.
+        schedule_cache_cleanup(Arc::clone(&first));
+        schedule_cache_cleanup(Arc::clone(&second));
+
+        tokio::time::timeout(CACHE_CLEANUP_IDLE + Duration::from_secs(1), async {
+            while !first.cache_removed.load(std::sync::atomic::Ordering::Acquire)
+                || !second.cache_removed.load(std::sync::atomic::Ordering::Acquire)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("per-file cache cleanup did not finish independently");
+
+        assert!(!first_path.exists());
+        assert!(!second_path.exists());
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_unverified_cache_is_not_removed() {
+        use super::schedule_cache_cleanup;
+
+        let cache = Arc::new(TransferCache::new(100).unwrap());
+        let path = cache.path.clone();
+        cache.record_served_range(ByteRange { start: 0, end: 48 });
+        mark_cache_verified(&cache);
+
+        schedule_cache_cleanup(Arc::clone(&cache));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(path.exists());
+        assert!(!cache.cache_removed.load(std::sync::atomic::Ordering::Acquire));
+
+        cache.record_served_range(ByteRange { start: 49, end: 99 });
+        cache.update(|progress| progress.verified = false);
+        schedule_cache_cleanup(Arc::clone(&cache));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(path.exists());
+        assert!(!cache.cache_removed.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[tokio::test]
@@ -1962,10 +2598,83 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_and_multi_ranges() {
+    fn rejects_invalid_and_unsatisfiable_single_ranges() {
         assert_eq!(parse_range("bytes=1000-1001", 1000), None);
-        assert_eq!(parse_range("bytes=1-2,4-5", 1000), None);
         assert_eq!(parse_range("bytes=5-4", 1000), None);
+    }
+
+    #[test]
+    fn unsupported_multi_ranges_fall_back_to_full_response() {
+        assert_eq!(select_http_range("bytes=0-9,20-29", 100), Ok(None));
+        assert_eq!(select_http_range("Bytes=0-9,20-29", 100), Ok(None));
+        assert_eq!(select_http_range("items=0-9", 100), Ok(None));
+        assert_eq!(select_http_range("bytes=0-9", 100), Ok(Some(ByteRange { start: 0, end: 9 })));
+        assert_eq!(select_http_range("bytes=1000-1001", 100), Err(()));
+    }
+
+    #[test]
+    fn retry_preserves_digest_for_partially_delivered_http_range() {
+        use sha2::{Digest, Sha256};
+
+        let cache = TransferCache::new(100).unwrap();
+        let digest: [u8; 32] = Sha256::digest(b"verified chunk bytes").into();
+        cache.chunk_digests.lock().unwrap()[0] = Some(digest);
+        let generation = cache.generation.load(std::sync::atomic::Ordering::Acquire);
+
+        // The enclosing HTTP range never completed, so there is no range
+        // coverage to retain. The first yielded chunk still has to be protected.
+        assert!(cache.record_delivered_chunk_digest_for_generation(0, generation));
+        assert!(!cache.has_been_fully_served());
+
+        reset_failed_transfer_for_retry(&cache);
+        assert_eq!(cache.delivered_chunk_digest(0), Some(digest));
+    }
+
+    #[test]
+    fn retry_preserves_delivered_coverage_and_invalidates_old_response_generation() {
+        use sha2::{Digest, Sha256};
+
+        let cache = TransferCache::new(100).unwrap();
+        let delivered_digest: [u8; 32] = Sha256::digest(b"previous-chunk").into();
+        cache.chunk_digests.lock().unwrap()[0] = Some(delivered_digest);
+        cache.record_served_range(ByteRange { start: 0, end: 99 });
+        cache.update(|progress| {
+            progress.bytes_downloaded = 100;
+            progress.bytes_served = 100;
+            progress.verified = false;
+        });
+        let previous_generation = cache.generation.load(std::sync::atomic::Ordering::Acquire);
+
+        reset_failed_transfer_for_retry(&cache);
+
+        assert_eq!(cache.generation.load(std::sync::atomic::Ordering::Acquire), previous_generation + 1);
+        assert!(cache.has_been_fully_served());
+        assert_eq!(cache.delivered_chunk_digest(0), Some(delivered_digest));
+        let progress = cache.progress.borrow().clone();
+        assert_eq!(progress.bytes_downloaded, 0);
+        assert_eq!(progress.bytes_served, 100);
+        assert!(!progress.verified);
+    }
+
+    #[test]
+    fn completed_or_removed_cache_is_unavailable_to_get_and_head() {
+        let cache = TransferCache::new(100).unwrap();
+        let mut progress = cache.progress.borrow().clone();
+        assert!(!cache.is_unavailable(&progress));
+
+        cache.cancelled.store(true, std::sync::atomic::Ordering::Release);
+        assert!(cache.is_unavailable(&progress));
+        cache.cancelled.store(false, std::sync::atomic::Ordering::Release);
+        progress.cancelled = true;
+        assert!(cache.is_unavailable(&progress));
+        progress.cancelled = false;
+
+        cache.cache_cleanup_started.store(true, std::sync::atomic::Ordering::Release);
+        assert!(cache.is_unavailable(&progress));
+        cache.cache_cleanup_started.store(false, std::sync::atomic::Ordering::Release);
+
+        cache.cache_removed.store(true, std::sync::atomic::Ordering::Release);
+        assert!(cache.is_unavailable(&progress));
     }
 
     #[test]
@@ -2043,11 +2752,37 @@ mod tests {
             cache,
         };
 
-        let line = status_line(&entry, 10_500_000.0, 8_000_000.0);
+        let line = status_line(&entry, 10_500_000.0);
         assert!(!line.contains('\n'));
-        assert!(line.contains("WAIT"));
+        assert!(line.contains("Waiting"));
+        assert!(line.contains("Telegram 10.5M/s"));
+        assert!(!line.contains("tg"));
+        assert!(!line.contains("TX:"));
         assert!(line.contains(file_name));
         assert!(!line.contains('…'));
+    }
+
+    #[test]
+    fn dashboard_distinguishes_ready_delivering_and_completed_files() {
+        let cache = Arc::new(TransferCache::new(100).unwrap());
+        let entry = DownloadEntry {
+            message_id: 3,
+            file_name: "status-test.bin".to_owned(),
+            size: 100,
+            cache: Arc::clone(&cache),
+        };
+
+        cache.update(|progress| {
+            progress.completed = true;
+            progress.verified = true;
+        });
+        assert!(status_line(&entry, 0.0).contains("Ready"));
+
+        cache.update(|progress| progress.bytes_served = 50);
+        assert!(status_line(&entry, 0.0).contains("Delivering"));
+
+        cache.record_served_range(ByteRange { start: 0, end: 99 });
+        assert!(status_line(&entry, 0.0).contains("Completed"));
     }
 
     #[test]

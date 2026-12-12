@@ -16,7 +16,7 @@ use rustyline::{DefaultEditor, error::ReadlineError};
     name = "telifetch",
     version,
     about = "Search Telegram Saved Messages and create local download links",
-    long_about = "Run without a subcommand for the interactive anime/file search workflow. The existing diagnostic commands remain available as subcommands."
+    long_about = "Run without a subcommand to search Telegram Saved Messages or browse recent document files. The diagnostic commands remain available as subcommands."
 )]
 struct Cli {
     /// Path to a COPY of Telegram Desktop's tdata folder (needed only for the first run).
@@ -150,25 +150,39 @@ async fn run_interactive(
 
     let mut editor = DefaultEditor::new()
         .context("Could not initialize the interactive line editor")?;
-    let query = prompt_line(&mut editor, "Anime name / filename to search: ")?;
-    if query.is_empty() {
-        bail!("The search term cannot be empty");
-    }
+    let query = prompt_line(
+        &mut editor,
+        "Search Saved Messages (leave blank to show recent files): ",
+    )?;
+    let show_recent = query.is_empty();
 
     let saved_messages = telegram::saved_messages_peer(&client).await?;
     println!();
-    println!("Searching Telegram's document index in Saved Messages for '{query}'...");
 
-    let results = telegram::search_files(&client, saved_messages.clone(), &query).await?;
+    let results = if show_recent {
+        println!("Loading recent document files from Saved Messages...");
+        telegram::recent_files(&client, saved_messages.clone(), 50).await?
+    } else {
+        println!("Searching Saved Messages for '{query}'...");
+        telegram::search_files(&client, saved_messages.clone(), &query).await?
+    };
 
     if results.is_empty() {
         println!();
-        println!("No document filenames matched '{query}'.");
+        if show_recent {
+            println!("No recent document files were found in Saved Messages.");
+        } else {
+            println!("No document filenames matched '{query}'.");
+        }
         return Ok(());
     }
 
     println!();
-    println!("Found {} matching file(s):", results.len());
+    if show_recent {
+        println!("Showing {} recent document file(s), newest first:", results.len());
+    } else {
+        println!("Found {} matching file(s):", results.len());
+    }
     println!("{:<6} {:<12} FILE NAME", "NO.", "SIZE");
     println!("{}", "-".repeat(100));
 

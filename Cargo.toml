@@ -1,6 +1,6 @@
 [package]
 name = "telifetch"
-version = "0.2.0-dev.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Local HTTP download bridge for files in Telegram Desktop chats"
