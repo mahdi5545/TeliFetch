@@ -343,6 +343,48 @@ pub async fn search_files(client: &Client, peer: Peer, query: &str) -> Result<Ve
     Ok(results)
 }
 
+/// Return recent document files from Saved Messages, newest first.
+/// The scan is bounded to avoid walking an unbounded message history when a
+/// user's recent messages contain mostly text, photos, or other media.
+pub async fn recent_files(client: &Client, peer: Peer, limit: usize) -> Result<Vec<SearchResult>> {
+    let safe_limit = limit.clamp(1, 100);
+    let scan_limit = safe_limit.saturating_mul(40).clamp(safe_limit, 5000);
+    let peer_ref = peer
+        .to_ref()
+        .await
+        .map_err(|error| anyhow::anyhow!("Could not resolve Saved Messages: {error}"))?
+        .context("Saved Messages has no usable peer reference")?;
+
+    let mut messages = client.iter_messages(peer_ref).limit(scan_limit);
+    let mut results = Vec::with_capacity(safe_limit);
+
+    while results.len() < safe_limit {
+        let Some(message) = messages
+            .next()
+            .await
+            .context("Could not read recent Saved Messages")?
+        else {
+            break;
+        };
+
+        if let Some(Media::Document(document)) = message.media() {
+            let file_name = document
+                .name()
+                .filter(|value| !value.is_empty())
+                .unwrap_or("unnamed-file");
+            results.push(SearchResult {
+                message_id: message.id(),
+                file_name: file_name.to_owned(),
+                size: document.size().unwrap_or_default() as u64,
+            });
+        }
+    }
+
+    // Keep the advertised newest-first order even if iterator ordering changes.
+    results.sort_by(|left, right| right.message_id.cmp(&left.message_id));
+    Ok(results)
+}
+
 pub async fn list_files(client: &Client, peer: Peer, limit: usize) -> Result<()> {
     let safe_limit = limit.clamp(1, 1000);
     let peer_ref = peer
